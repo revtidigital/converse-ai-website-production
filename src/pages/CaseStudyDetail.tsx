@@ -109,6 +109,33 @@ const CaseStudyDetail = () => {
           rel="canonical"
           href={`https://theconverseai.com/case-studies/${caseStudy.slug}`}
         />
+        <script type="application/ld+json">
+          {JSON.stringify({
+            "@context": "https://schema.org",
+            "@type": "Article",
+            headline: `${caseStudy.company} Case Study`,
+            description: caseStudy.excerpt,
+            image: caseStudy.heroImage || DEFAULT_OG_IMAGE_URL,
+            datePublished: caseStudy.publishedDate,
+            author: {
+              "@type": "Organization",
+              name: "ConverseAI",
+              url: "https://theconverseai.com/",
+            },
+            publisher: {
+              "@type": "Organization",
+              name: "ConverseAI",
+              logo: {
+                "@type": "ImageObject",
+                url: "https://theconverseai.com/logo.png",
+              },
+            },
+            mainEntityOfPage: {
+              "@type": "WebPage",
+              "@id": `https://theconverseai.com/case-studies/${caseStudy.slug}`,
+            },
+          })}
+        </script>
       </Helmet>
 
       <div className="min-h-screen bg-background pt-16 md:pt-20">
