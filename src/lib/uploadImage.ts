@@ -1,6 +1,41 @@
 import { supabase } from "@/integrations/supabase/client";
 
 /**
+ * Downscale and re-encode an image as WebP in the browser before upload, so
+ * oversized Gemini/ChatGPT-generated PNGs (often 1-7MB) don't get stored
+ * as-is. Caps width at 1600px (blog content never renders wider) and uses
+ * quality 0.8, which is enough to bring multi-MB PNGs down to ~100-300KB.
+ * Falls back to the original file if the browser can't produce a smaller
+ * result (e.g. already-small images, unsupported canvas/webp in some
+ * environment) so we never make an upload worse.
+ */
+async function compressImage(file: File, maxWidth = 1600, quality = 0.8): Promise<File> {
+  if (!file.type.startsWith("image/") || file.type === "image/svg+xml") return file;
+
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) return file;
+
+  const scale = Math.min(1, maxWidth / bitmap.width);
+  const width = Math.round(bitmap.width * scale);
+  const height = Math.round(bitmap.height * scale);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return file;
+  ctx.drawImage(bitmap, 0, 0, width, height);
+
+  const blob: Blob | null = await new Promise((resolve) =>
+    canvas.toBlob(resolve, "image/webp", quality)
+  );
+  if (!blob || blob.size >= file.size) return file;
+
+  const newName = file.name.replace(/\.[a-zA-Z0-9]+$/, "") + ".webp";
+  return new File([blob], newName, { type: "image/webp" });
+}
+
+/**
  * Upload an image file to the public `blog-images` bucket and return a
  * host-relative WordPress-style URL. Requires an authenticated admin session
  * (bucket RLS allows authenticated uploads). Used by the Header Image picker and
@@ -14,7 +49,8 @@ import { supabase } from "@/integrations/supabase/client";
  * both, on any deployed domain (prod/staging blog, main-site preview).
  */
 export async function uploadBlogImage(file: File): Promise<string> {
-  const ext = (file.name.split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const compressed = await compressImage(file);
+  const ext = (compressed.name.split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "");
   const rand = Math.random().toString(36).slice(2, 8);
   const now = new Date();
   const yyyy = now.getFullYear();
@@ -25,7 +61,7 @@ export async function uploadBlogImage(file: File): Promise<string> {
   const path = `wp-content/${yyyy}/${mm}/${name}`;
   const { error } = await supabase.storage
     .from("blog-images")
-    .upload(path, file, { upsert: false, contentType: file.type || "image/jpeg" });
+    .upload(path, compressed, { upsert: false, contentType: compressed.type || "image/jpeg" });
   if (error) throw error;
   return `/wp-content/uploads/${yyyy}/${mm}/${name}`;
 }
