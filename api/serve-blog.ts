@@ -225,6 +225,30 @@ function cleanBlogImageUrl(src: string, blogBaseUrl: string): string {
   return src;
 }
 
+// Module-scope caches: reused across invocations on a warm Vercel lambda
+// instance instead of re-reading the file / re-creating the client on every
+// request (was the single biggest contributor to the ~2000ms TTFB).
+let cachedTemplate: string | null = null;
+function loadTemplate(): string {
+  if (cachedTemplate !== null) return cachedTemplate;
+  const htmlPath = path.join(process.cwd(), "dist", "index.html");
+  cachedTemplate = fs.readFileSync(htmlPath, "utf8");
+  return cachedTemplate;
+}
+
+let cachedSupabase: ReturnType<typeof createClient> | null = null;
+function getSupabase(): ReturnType<typeof createClient> | null {
+  if (cachedSupabase) return cachedSupabase;
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
+  const supabaseKey =
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY;
+  if (!supabaseUrl || !supabaseKey) return null;
+  cachedSupabase = createClient(supabaseUrl, supabaseKey);
+  return cachedSupabase;
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Headers", "content-type, authorization, apikey");
@@ -242,58 +266,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // Load the static index.html template
   let template = "";
   try {
-    const htmlPath = path.join(process.cwd(), "dist", "index.html");
-    template = fs.readFileSync(htmlPath, "utf8");
+    template = loadTemplate();
   } catch (err: any) {
     console.error("Error reading index.html template:", err.message);
     return res.status(500).send("Server initialization error: index.html not found.");
   }
 
-  // Setup Supabase Client
-  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
-  const supabaseKey =
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_ANON_KEY;
-
-  if (!supabaseUrl || !supabaseKey) {
+  const supabase = getSupabase();
+  if (!supabase) {
     console.warn("Database credentials missing. Serving default index.html");
     return res.setHeader("Content-Type", "text/html").send(template);
   }
 
-  const supabase = createClient(supabaseUrl, supabaseKey);
-
   // ── 301/302 redirects (old slug → new) ────────────────────────────────
-  // Managed via /admin/redirects (blog_redirects table). Runs before rendering
-  // so retired/renamed slugs hand off link equity instead of soft-404ing.
+  // Managed via /admin/redirects (blog_redirects table). Checked IN PARALLEL
+  // with the post lookup below (was previously sequential — doubled the
+  // round-trip latency for every single request, including the ~99% of
+  // hits that never match a redirect).
+  let redirectPromise: Promise<{ new_url: string; redirect_type: number } | null> = Promise.resolve(null);
   if (slug) {
-    try {
-      // Match encoded and decoded forms (e.g. ₹ arrives as %E2%82%B9), with/without trailing slash.
-      let decodedPath = cleanPath;
-      try { decodedPath = decodeURIComponent(cleanPath); } catch { /* keep raw */ }
-      const variants = Array.from(new Set([
-        cleanPath, `${cleanPath}/`, `/${slug}`, `/${slug}/`,
-        decodedPath, `${decodedPath}/`,
-      ]));
-      const { data: redirect } = await supabase
-        .from("blog_redirects")
-        .select("new_url, redirect_type")
-        .in("old_url", variants)
-        .eq("is_active", true)
-        .limit(1)
-        .maybeSingle();
-      if (redirect && redirect.new_url) {
-        const target = /^https?:\/\//.test(redirect.new_url)
-          ? redirect.new_url
-          : `${blogBaseUrl}${redirect.new_url.startsWith("/") ? "" : "/"}${redirect.new_url}`;
-        res.setHeader("Location", target);
-        res.setHeader("Cache-Control", "public, max-age=3600");
-        return res.status(redirect.redirect_type === 302 ? 302 : 301).end();
-      }
-    } catch (redirErr: any) {
-      console.error("Redirect lookup failed:", redirErr?.message);
-      // fall through to normal rendering
-    }
+    let decodedPath = cleanPath;
+    try { decodedPath = decodeURIComponent(cleanPath); } catch { /* keep raw */ }
+    const variants = Array.from(new Set([
+      cleanPath, `${cleanPath}/`, `/${slug}`, `/${slug}/`,
+      decodedPath, `${decodedPath}/`,
+    ]));
+    redirectPromise = supabase
+      .from("blog_redirects")
+      .select("new_url, redirect_type")
+      .in("old_url", variants)
+      .eq("is_active", true)
+      .limit(1)
+      .maybeSingle()
+      .then(({ data }: any) => data || null)
+      .catch((redirErr: any) => {
+        console.error("Redirect lookup failed:", redirErr?.message);
+        return null;
+      });
   }
 
   // If homepage or no slug, serve blog index page metadata
@@ -349,13 +358,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const modifiedHtml = injectBodyHtml(injectSeoMetadata(template, headTags), bodyHtml);
 
     res.setHeader("Content-Type", "text/html");
-    res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
+    res.setHeader("Cache-Control", "public, max-age=300, s-maxage=300, stale-while-revalidate=86400");
     return res.status(200).send(modifiedHtml);
   }
 
   try {
-    // Query published blog post matching the slug
-    const { data: post, error } = await supabase
+    // Query published blog post matching the slug, in parallel with the
+    // redirect lookup started above — and pull FAQs via the same join
+    // (post_id fkey) instead of a separate round-trip after this one.
+    const postPromise = supabase
       .from("blog_posts")
       .select(`
         id,
@@ -375,14 +386,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         twitter_description,
         featured_image:blog_images!featured_image_id(storage_url,original_url),
         og_image:blog_images!og_image_id(storage_url,original_url),
-        twitter_image:blog_images!twitter_image_id(storage_url,original_url)
+        twitter_image:blog_images!twitter_image_id(storage_url,original_url),
+        blog_faqs(question,answer,order_index)
       `)
       .eq("slug", slug)
       .eq("status", "published")
       .is("deleted_at", null)
       .maybeSingle();
 
+    const [{ data: post, error }, redirect] = await Promise.all([postPromise, redirectPromise]);
+
     if (error) throw error;
+
+    // A matched redirect takes priority over a stale/renamed post row.
+    if (redirect && redirect.new_url) {
+      const target = /^https?:\/\//.test(redirect.new_url)
+        ? redirect.new_url
+        : `${blogBaseUrl}${redirect.new_url.startsWith("/") ? "" : "/"}${redirect.new_url}`;
+      res.setHeader("Location", target);
+      res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400");
+      return res.status(redirect.redirect_type === 302 ? 302 : 301).end();
+    }
 
     // If no post found:
     //  - blog root ("/") → serve the blog listing SPA
@@ -395,7 +419,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const isLocal = host.includes("localhost") || host.includes("127.0.0.1");
       if (cleanPath && !isLocal) {
         res.setHeader("Location", `https://theconverseai.com${cleanPath}`);
-        res.setHeader("Cache-Control", "public, max-age=3600");
+        res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400");
         return res.status(301).end();
       }
       return res.setHeader("Content-Type", "text/html").send(template);
@@ -429,19 +453,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const twImgUrl = imgUrlOf(post.twitter_image, rawFeaturedUrl) || fImgUrl;
 
     // FAQ rows (if any) power the FAQPage rich result. Combines the structured
-    // blog_faqs table with any inline FAQ blocks placed in the article body, so
-    // schema generation works regardless of which one the author used.
-    let faqs: { question: string; answer: string }[] = [];
-    try {
-      const { data: faqRows } = await supabase
-        .from("blog_faqs")
-        .select("question, answer, order_index")
-        .eq("post_id", (post as any).id)
-        .order("order_index", { ascending: true });
-      faqs = (faqRows || []).map((f: any) => ({ question: f.question, answer: f.answer }));
-    } catch (faqErr: any) {
-      console.error("FAQ fetch failed:", faqErr?.message);
-    }
+    // blog_faqs table (joined in the post query above — no separate round-trip)
+    // with any inline FAQ blocks placed in the article body, so schema
+    // generation works regardless of which one the author used.
+    const faqRows = ((post as any).blog_faqs || []) as { question: string; answer: string; order_index: number }[];
+    let faqs: { question: string; answer: string }[] = [...faqRows]
+      .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0))
+      .map((f) => ({ question: f.question, answer: f.answer }));
     faqs = faqs.concat(extractInlineFaqs(post.content_html || ""));
 
     const isNoindex = NOINDEX_SLUGS.has(post.slug);
@@ -571,7 +589,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const modifiedHtml = injectBodyHtml(injectSeoMetadata(template, headTags), bodyHtml);
 
     res.setHeader("Content-Type", "text/html");
-    res.setHeader("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400");
+    res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400");
     return res.status(200).send(modifiedHtml);
   } catch (err: any) {
     console.error("Error serving blog post metadata:", err.message);
