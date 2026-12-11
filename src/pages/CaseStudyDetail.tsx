@@ -86,6 +86,8 @@ const CaseStudyDetail = () => {
 
   const links = shareLinks(pageUrl, caseStudy.tagline);
 
+  const publishedDateISO = new Date(`1 ${caseStudy.publishedDate}`).toISOString();
+
   /* Table of Contents entries */
   const tocEntries = [
     { label: "The Challenge", id: "cs-challenge" },
@@ -116,7 +118,8 @@ const CaseStudyDetail = () => {
             headline: `${caseStudy.company} Case Study`,
             description: caseStudy.excerpt,
             image: caseStudy.heroImage || DEFAULT_OG_IMAGE_URL,
-            datePublished: caseStudy.publishedDate,
+            datePublished: publishedDateISO,
+            dateModified: publishedDateISO,
             author: {
               "@type": "Organization",
               name: "ConverseAI",
