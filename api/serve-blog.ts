@@ -349,7 +349,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const modifiedHtml = injectBodyHtml(injectSeoMetadata(template, headTags), bodyHtml);
 
     res.setHeader("Content-Type", "text/html");
-    res.setHeader("Cache-Control", "public, max-age=300");
+    res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
     return res.status(200).send(modifiedHtml);
   }
 
@@ -571,7 +571,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const modifiedHtml = injectBodyHtml(injectSeoMetadata(template, headTags), bodyHtml);
 
     res.setHeader("Content-Type", "text/html");
-    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400");
     return res.status(200).send(modifiedHtml);
   } catch (err: any) {
     console.error("Error serving blog post metadata:", err.message);
