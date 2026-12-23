@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { submitContactForm } from "@/lib/submitContactForm";
+import { HONEYPOT_STYLE, MIN_FILL_TIME_MS } from "@/lib/formSecurity";
+import { isTurnstileEnabled, TurnstileWidget } from "@/components/TurnstileWidget";
 import { usePartialLeadCapture } from "@/lib/usePartialLeadCapture";
 import { trackFormError, trackFormStart, trackFormSubmitClick, trackFormSuccess, trackFormView } from "@/lib/tracking";
 
@@ -205,6 +207,9 @@ const AIForSMB = () => {
   const [emailError, setEmailError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formSubmitted, setFormSubmitted] = useState(false);
+  const [honeypot, setHoneypot] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const formLoadedAtRef = useRef<number>(Date.now());
   const capturePartialLead = usePartialLeadCapture("Partial Lead – SMB AI Diagnostic");
   const hasStartedPdfForm = useRef(false);
   const { toast } = useToast();
@@ -225,6 +230,15 @@ const AIForSMB = () => {
     trackFormSubmitClick("smb_ai_starting_point_pdf", { form_location: "smb_page_pdf_card" });
     setEmailError("");
 
+    if (honeypot.trim()) {
+      return;
+    }
+
+    if (Date.now() - formLoadedAtRef.current < MIN_FILL_TIME_MS) {
+      toast({ title: "Please wait a moment", description: "Please wait a few seconds before submitting.", variant: "destructive" });
+      return;
+    }
+
     if (!email.trim()) {
       setEmailError("Work email is required.");
       trackFormError("smb_ai_starting_point_pdf", "email_required", { form_location: "smb_page_pdf_card" });
@@ -239,11 +253,20 @@ const AIForSMB = () => {
       return;
     }
 
+    if (isTurnstileEnabled() && !turnstileToken) {
+      toast({
+        title: "Verification required",
+        description: "Please complete the security check before submitting.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     setIsSubmitting(true);
 
     try {
       await submitContactForm({
-        fullName: "SMB AI Starting Point PDF",
+        fullName: "N/A",
         email,
         phone: "",
         countryName: "",
@@ -251,6 +274,9 @@ const AIForSMB = () => {
         subject: "AI Starting Point PDF request",
         message: "Requested the AI Starting Point PDF from the SMB solutions page.",
         form_source: "SMB AI Diagnostic PDF",
+        honeypot,
+        form_loaded_at: formLoadedAtRef.current,
+        turnstile_token: turnstileToken,
       });
 
       trackFormSuccess("smb_ai_starting_point_pdf", { form_location: "smb_page_pdf_card" });
@@ -461,6 +487,16 @@ const AIForSMB = () => {
                       </div>
                     ) : (
                       <form onSubmit={handlePdfRequest} onFocus={trackPdfFormStart} className="space-y-4" noValidate>
+                        <input
+                          type="text"
+                          name="website"
+                          value={honeypot}
+                          onChange={(e) => setHoneypot(e.target.value)}
+                          tabIndex={-1}
+                          autoComplete="off"
+                          aria-hidden="true"
+                          style={HONEYPOT_STYLE}
+                        />
                         <div className="space-y-2">
                           <label htmlFor="smb-email" className="sr-only">
                             Work email
@@ -483,6 +519,7 @@ const AIForSMB = () => {
                             </p>
                           )}
                         </div>
+                        <TurnstileWidget onToken={setTurnstileToken} />
                         <Button
                           variant="hero"
                           size="lg"

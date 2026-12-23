@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Helmet } from "react-helmet-async";
 import { Link } from "react-router-dom";
 import { ArrowRight, CheckCircle, Clock, ShieldCheck } from "lucide-react";
@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { submitContactForm } from "@/lib/submitContactForm";
+import { HONEYPOT_STYLE, MIN_FILL_TIME_MS, validatePhoneInput } from "@/lib/formSecurity";
+import { isTurnstileEnabled, TurnstileWidget } from "@/components/TurnstileWidget";
 import { usePartialLeadCapture } from "@/lib/usePartialLeadCapture";
 // Runtime helpers are dynamically imported at PDF-generation time so pdf-lib is
 // code-split out of the main bundle (this is a public page). Type is erased at build.
@@ -103,6 +105,9 @@ const AIAuditIntake = () => {
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [honeypot, setHoneypot] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const formLoadedAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     trackFormView(FORM_ID, { form_location: FORM_LOC });
@@ -140,6 +145,13 @@ const AIAuditIntake = () => {
     e.preventDefault();
     trackFormSubmitClick(FORM_ID, { form_location: FORM_LOC });
 
+    if (honeypot.trim()) {
+      return;
+    }
+    if (Date.now() - formLoadedAtRef.current < MIN_FILL_TIME_MS) {
+      toast({ title: "Please wait a moment", description: "Please review your details before submitting.", variant: "destructive" });
+      return;
+    }
     if (!fullName.trim()) {
       toast({ title: "Name required", description: "Please enter your name.", variant: "destructive" });
       return;
@@ -151,6 +163,16 @@ const AIAuditIntake = () => {
     }
     if (!company.trim()) {
       toast({ title: "Company required", description: "Please enter your company name.", variant: "destructive" });
+      return;
+    }
+    const phoneCheck = validatePhoneInput(phone);
+    if (!phoneCheck.valid) {
+      trackFormError(FORM_ID, "invalid_phone", { form_location: FORM_LOC });
+      toast({ title: "Invalid phone number", description: phoneCheck.error, variant: "destructive" });
+      return;
+    }
+    if (isTurnstileEnabled() && !turnstileToken) {
+      toast({ title: "Verification required", description: "Please complete the security check before submitting.", variant: "destructive" });
       return;
     }
 
@@ -200,6 +222,9 @@ const AIAuditIntake = () => {
         subject: `AI Readiness Audit request — ${company.trim()}`,
         message: buildMessage(),
         form_source: "AI Readiness Audit Intake",
+        honeypot,
+        form_loaded_at: formLoadedAtRef.current,
+        turnstile_token: turnstileToken,
         extraFields,
       });
       trackFormSuccess(FORM_ID, { form_location: FORM_LOC });
@@ -291,6 +316,17 @@ const AIAuditIntake = () => {
               ) : (
                 <AnimatedSection>
                   <form onSubmit={handleSubmit} onChange={handleFirstInput} className="space-y-10">
+                    {/* Honeypot field hidden off-screen for bot detection */}
+                    <input
+                      type="text"
+                      name="website"
+                      value={honeypot}
+                      onChange={(e) => setHoneypot(e.target.value)}
+                      tabIndex={-1}
+                      autoComplete="off"
+                      aria-hidden="true"
+                      style={HONEYPOT_STYLE}
+                    />
                     {/* About you */}
                     <div className="glass-card rounded-2xl p-6 md:p-8 border border-border/60 bg-white/80">
                       <h2 className="text-xl font-semibold mb-5">About you</h2>
@@ -432,6 +468,7 @@ const AIAuditIntake = () => {
                     </div>
 
                     <div className="flex flex-col items-start gap-3">
+                      <TurnstileWidget onToken={setTurnstileToken} />
                       <Button type="submit" variant="hero" size="xl" disabled={isSubmitting}>
                         {isSubmitting ? "Sending…" : "Submit — get my proposal in 48 hours"}
                         {!isSubmitting && <ArrowRight className="w-5 h-5" />}

@@ -1,4 +1,12 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
+import {
+  EMAIL_REGEX,
+  checkRateLimit,
+  getClientIp,
+  validateHoneypotAndTiming,
+  validatePhoneServer,
+  verifyCaptchaServer,
+} from "./_security";
 
 const BREVO_API_KEY = process.env.BREVO_API_KEY || "";
 const BREVO_SENDER_EMAIL = "hello@theconverseai.com";
@@ -1028,7 +1036,17 @@ function buildAdminNotificationTemplate({
     })
     .join("");
 
-  const cleanPhone = (phone || "").replace(/[^0-9+]/g, "");
+  const normalizeField = (val?: string, fallback = "N/A") => {
+    const trimmed = (val || "").trim();
+    if (!trimmed || trimmed.toLowerCase() === "undefined" || trimmed.toLowerCase() === "null") {
+      return fallback;
+    }
+    return trimmed;
+  };
+
+  const safeFullName = normalizeField(fullName, "Website Visitor");
+  const safePhone = normalizeField(phone, "");
+  const cleanPhone = safePhone.replace(/[^0-9+]/g, "");
   const waUrl = cleanPhone ? `https://wa.me/${cleanPhone.replace(/^\+/, "")}` : null;
 
   return `<!DOCTYPE html>
@@ -1042,7 +1060,7 @@ function buildAdminNotificationTemplate({
   <div style="max-width:620px;margin:0 auto;background:#FFFFFF;border-radius:12px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.06);border:1px solid #E5E7EB;">
     <div style="background:linear-gradient(135deg, #7C3AED 0%, #9D00FF 100%);padding:24px 28px;color:#FFFFFF;">
       <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#DDD6FE;margin-bottom:4px;">ConverseAI Website Lead Alert</div>
-      <h1 style="margin:0;font-size:22px;font-weight:700;color:#FFFFFF;line-height:1.3;">New Inbound Lead: ${escapeHtml(fullName || "Website Visitor")}</h1>
+      <h1 style="margin:0;font-size:22px;font-weight:700;color:#FFFFFF;line-height:1.3;">New Inbound Lead: ${escapeHtml(safeFullName)}</h1>
       <div style="font-size:13px;color:#F5F3FF;margin-top:6px;">Form Source: <strong>${escapeHtml(form_source || "Website Form")}</strong></div>
     </div>
 
@@ -1052,7 +1070,7 @@ function buildAdminNotificationTemplate({
         <table style="width:100%;border-collapse:collapse;font-size:14px;">
           <tr>
             <td style="padding:5px 0;width:130px;color:#6B7280;font-weight:500;">Full Name:</td>
-            <td style="padding:5px 0;color:#111827;font-weight:600;">${escapeHtml(fullName || "N/A")}</td>
+            <td style="padding:5px 0;color:#111827;font-weight:600;">${escapeHtml(safeFullName === "Website Visitor" ? "N/A" : safeFullName)}</td>
           </tr>
           <tr>
             <td style="padding:5px 0;color:#6B7280;font-weight:500;">Email:</td>
@@ -1060,7 +1078,7 @@ function buildAdminNotificationTemplate({
           </tr>
           <tr>
             <td style="padding:5px 0;color:#6B7280;font-weight:500;">Phone:</td>
-            <td style="padding:5px 0;color:#111827;">${phone ? `<a href="tel:${escapeHtml(phone)}" style="color:#7C3AED;text-decoration:none;font-weight:600;">${escapeHtml(phone)}</a>` : "N/A"}</td>
+            <td style="padding:5px 0;color:#111827;">${safePhone ? `<a href="tel:${escapeHtml(safePhone)}" style="color:#7C3AED;text-decoration:none;font-weight:600;">${escapeHtml(safePhone)}</a>` : "N/A"}</td>
           </tr>
           ${countryName && countryName !== "N/A" ? `
           <tr>
@@ -1105,6 +1123,157 @@ function buildAdminNotificationTemplate({
 </html>`;
 }
 
+export interface BrevoLeadEmailInput {
+  email: string;
+  fullName?: string;
+  phone?: string;
+  countryName?: string;
+  product?: string;
+  subject?: string;
+  message?: string;
+  form_source?: string;
+  page_url?: string;
+  extraFields?: Record<string, string>;
+}
+
+export async function dispatchBrevoLeadEmails(input: BrevoLeadEmailInput) {
+  const { email, fullName, phone, countryName, product, subject, extraFields, message, form_source, page_url } = input;
+
+  if (
+    extraFields?.partial_lead === "true" ||
+    extraFields?.send_user_email === "false"
+  ) {
+    return { skipped: true as const, reason: "Partial lead" };
+  }
+
+  const normalizedName = (fullName || "").trim();
+  const displayName =
+    normalizedName &&
+    normalizedName.toLowerCase() !== "undefined" &&
+    normalizedName.toLowerCase() !== "null" &&
+    normalizedName !== "N/A"
+      ? normalizedName
+      : "";
+
+  // Extract first name cleanly
+  const firstName = displayName ? displayName.split(/\s+/)[0] : "there";
+
+  // Detect if demo booking / scheduling walkthrough was requested
+  const formSource = (form_source || "").toLowerCase();
+  const rawInterest = (product || subject || message || "").toLowerCase();
+
+  const isDemoBooking =
+    formSource.includes("book demo") ||
+    formSource.includes("demo") ||
+    rawInterest.includes("book demo");
+
+  const isWhatsApp =
+    rawInterest.includes("whatsapp") ||
+    rawInterest.includes("shop") ||
+    rawInterest.includes("catalog") ||
+    rawInterest.includes("wa-");
+
+  let htmlContent: string;
+  let serviceSubject: string;
+  let campaignTag: string;
+
+  if (isDemoBooking) {
+    htmlContent = buildDemoWalkthroughTemplate(firstName, product || "AI Solutions");
+    serviceSubject = "Your 1-on-1 Demo Walkthrough with ConverseAI";
+    campaignTag = "demo-walkthrough";
+  } else if (isWhatsApp) {
+    htmlContent = buildWhatsAppMasterTemplate(firstName);
+    serviceSubject = "Official Meta Cloud API WhatsApp AI Chatbots — ConverseAI";
+    campaignTag = "whatsapp-followup";
+  } else {
+    const serviceConfig = getServiceConfig(rawInterest);
+    htmlContent = buildHtmlTemplate(firstName, serviceConfig);
+    serviceSubject = serviceConfig.subject;
+    campaignTag = serviceConfig.ctaCampaign;
+  }
+
+  // 1. Visitor confirmation payload
+  const brevoPayload = {
+    sender: { name: BREVO_SENDER_NAME, email: BREVO_SENDER_EMAIL },
+    to: [{ email: email.trim(), name: displayName || firstName }],
+    replyTo: {
+      email: "contact@theconverseai.com",
+      name: "Converse AI Support",
+    },
+    subject: serviceSubject,
+    htmlContent,
+    tags: [campaignTag, "website-inbound-lead"],
+  };
+
+  // 2. Admin lead alert payload
+  const adminLeadLabel = displayName || email.trim();
+  const adminSubject = `[New Lead Alert] ${product || form_source || "Inquiry"} — ${adminLeadLabel}`;
+  const adminNotificationRecipients = [
+    { email: ADMIN_NOTIFICATION_EMAIL, name: "Himanshu" },
+    { email: "theconverseai@gmail.com", name: "ConverseAI Team" },
+  ];
+  const adminPayload: Record<string, unknown> = {
+    sender: { name: "ConverseAI Lead Alert", email: BREVO_SENDER_EMAIL },
+    to: adminNotificationRecipients,
+    replyTo: {
+      email: email.trim(),
+      name: displayName || firstName,
+    },
+    subject: adminSubject,
+    htmlContent: buildAdminNotificationTemplate({
+      fullName: displayName,
+      email: email.trim(),
+      phone,
+      countryName,
+      product,
+      subject,
+      message,
+      form_source,
+      page_url,
+      extraFields,
+    }),
+    tags: ["admin-lead-alert", campaignTag],
+  };
+
+  if (extraFields?.pdf_base64 && extraFields?.pdf_filename) {
+    adminPayload.attachment = [
+      {
+        name: extraFields.pdf_filename,
+        content: extraFields.pdf_base64,
+      },
+    ];
+  }
+
+  const sendBrevo = async (payload: Record<string, unknown>) => {
+    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "api-key": BREVO_API_KEY,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    return resp.json().catch(() => ({}));
+  };
+
+  const [userRes, adminRes] = await Promise.allSettled([
+    sendBrevo(brevoPayload),
+    sendBrevo(adminPayload),
+  ]);
+
+  const result = userRes.status === "fulfilled" ? userRes.value : {};
+
+  return {
+    skipped: false as const,
+    success: true,
+    serviceSent: serviceSubject,
+    adminAlertSent: adminRes.status === "fulfilled",
+    campaign: campaignTag,
+    messageId: (result as { messageId?: string }).messageId,
+  };
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
@@ -1112,140 +1281,74 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const { email, fullName, phone, countryName, product, subject, extraFields, message, form_source, page_url } =
-      req.body || {};
+    const {
+      email,
+      fullName,
+      phone,
+      countryName,
+      product,
+      subject,
+      extraFields,
+      message,
+      form_source,
+      page_url,
+      honeypot,
+      form_loaded_at,
+      captcha_token,
+      turnstile_token,
+    } = req.body || {};
 
-    if (!email || typeof email !== "string" || !email.includes("@")) {
+    if (!email || typeof email !== "string" || !EMAIL_REGEX.test(email.trim())) {
       return res.status(400).json({ error: "Valid email is required." });
     }
 
-    // Skip sending email for partial leads (abandoned forms on email blur)
-    if (
+    const isPartialLead =
       extraFields?.partial_lead === "true" ||
-      extraFields?.send_user_email === "false"
-    ) {
+      extraFields?.send_user_email === "false";
+
+    if (isPartialLead) {
       return res.status(200).json({ skipped: true, reason: "Partial lead" });
     }
 
-    // Extract first name cleanly
-    const firstName = (fullName || "").trim().split(/\s+/)[0] || "there";
-
-    // Detect if demo booking / scheduling walkthrough was requested
-    const formSource = (form_source || "").toLowerCase();
-    const rawInterest = (product || subject || message || "").toLowerCase();
-
-    const isDemoBooking =
-      formSource.includes("book demo") ||
-      formSource.includes("demo") ||
-      rawInterest.includes("book demo");
-
-    const isWhatsApp =
-      rawInterest.includes("whatsapp") ||
-      rawInterest.includes("shop") ||
-      rawInterest.includes("catalog") ||
-      rawInterest.includes("wa-");
-
-    let htmlContent: string;
-    let serviceSubject: string;
-    let campaignTag: string;
-
-    if (isDemoBooking) {
-      // 1. DEDICATED DEMO WALKTHROUGH SCHEDULING MASTER TEMPLATE (User clicks to pick slot on /book-demo)
-      htmlContent = buildDemoWalkthroughTemplate(firstName, product || "AI Solutions");
-      serviceSubject = "Your 1-on-1 Demo Walkthrough with ConverseAI";
-      campaignTag = "demo-walkthrough";
-    } else if (isWhatsApp) {
-      // 2. DEDICATED 7-SECTION WHATSAPP MASTER TEMPLATE
-      htmlContent = buildWhatsAppMasterTemplate(firstName);
-      serviceSubject = "Official Meta Cloud API WhatsApp AI Chatbots — ConverseAI";
-      campaignTag = "whatsapp-followup";
-    } else {
-      // 3. SPECIALIZED SERVICE PROFILE (VOICE AGENT / AUDIT / SALES AI / GENERAL)
-      const serviceConfig = getServiceConfig(rawInterest);
-      htmlContent = buildHtmlTemplate(firstName, serviceConfig);
-      serviceSubject = serviceConfig.subject;
-      campaignTag = serviceConfig.ctaCampaign;
+    const honeypotCheck = validateHoneypotAndTiming(honeypot, form_loaded_at, false);
+    if (!honeypotCheck.valid) {
+      return res.status(400).json({ error: honeypotCheck.reason });
     }
 
-    // 1. Visitor confirmation payload
-    const brevoPayload = {
-      sender: { name: BREVO_SENDER_NAME, email: BREVO_SENDER_EMAIL },
-      to: [{ email: email.trim(), name: fullName || firstName }],
-      replyTo: {
-        email: "contact@theconverseai.com",
-        name: "Converse AI Support",
-      },
-      subject: serviceSubject,
-      htmlContent,
-      tags: [campaignTag, "website-inbound-lead"],
-    };
-
-    // 2. Admin lead alert payload (sent directly to himanshu@theconverseai.com & theconverseai@gmail.com)
-    const adminSubject = `[New Lead Alert] ${product || form_source || "Inquiry"} — ${fullName || email.trim()}`;
-    const adminNotificationRecipients = [
-      { email: ADMIN_NOTIFICATION_EMAIL, name: "Himanshu" },
-      { email: "theconverseai@gmail.com", name: "ConverseAI Team" },
-    ];
-    const adminPayload: Record<string, unknown> = {
-      sender: { name: "ConverseAI Lead Alert", email: BREVO_SENDER_EMAIL },
-      to: adminNotificationRecipients,
-      replyTo: {
-        email: email.trim(),
-        name: fullName || firstName,
-      },
-      subject: adminSubject,
-      htmlContent: buildAdminNotificationTemplate({
-        fullName,
-        email: email.trim(),
-        phone,
-        countryName,
-        product,
-        subject,
-        message,
-        form_source,
-        page_url,
-        extraFields,
-      }),
-      tags: ["admin-lead-alert", campaignTag],
-    };
-
-    // If PDF was generated during AI Readiness Audit, attach it directly to the admin email
-    if (extraFields?.pdf_base64 && extraFields?.pdf_filename) {
-      adminPayload.attachment = [
-        {
-          name: extraFields.pdf_filename,
-          content: extraFields.pdf_base64,
-        },
-      ];
+    const phoneCheck = validatePhoneServer(phone);
+    if (!phoneCheck.valid) {
+      return res.status(400).json({ error: phoneCheck.reason });
     }
 
-    const sendBrevo = async (payload: Record<string, unknown>) => {
-      const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
-        method: "POST",
-        headers: {
-          accept: "application/json",
-          "api-key": BREVO_API_KEY,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
-      return resp.json().catch(() => ({}));
-    };
+    const clientIp = getClientIp(req);
+    const rateCheck = checkRateLimit(clientIp, email);
+    if (!rateCheck.allowed) {
+      return res.status(429).json({ error: rateCheck.reason });
+    }
 
-    const [userRes, adminRes] = await Promise.allSettled([
-      sendBrevo(brevoPayload),
-      sendBrevo(adminPayload),
-    ]);
-
-    const result = userRes.status === "fulfilled" ? userRes.value : {};
-
-    return res.status(200).json({
-      success: true,
-      serviceSent: serviceSubject,
-      adminAlertSent: adminRes.status === "fulfilled",
-      campaign: campaignTag,
-      messageId: (result as { messageId?: string }).messageId,
+    const captchaCheck = await verifyCaptchaServer({
+      turnstileToken: turnstile_token,
+      recaptchaToken: captcha_token,
+      clientIp,
     });
+    if (!captchaCheck.valid) {
+      return res.status(403).json({ error: captchaCheck.reason });
+    }
+
+    const outcome = await dispatchBrevoLeadEmails({
+      email,
+      fullName,
+      phone,
+      countryName,
+      product,
+      subject,
+      extraFields,
+      message,
+      form_source,
+      page_url,
+    });
+
+    return res.status(200).json(outcome);
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.error("Server error sending Brevo email:", errorMsg);
